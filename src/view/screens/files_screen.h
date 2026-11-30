@@ -16,7 +16,8 @@
 
 namespace screen {
 
-// A file browser that fills the Send tab's selection.
+// A file browser that fills the Send tab's selection, newest entries first.
+//   Up/Down move, wrapping around at either end
 //   Enter  open a folder; on a file, select it (or toggle it while marking)
 //   Space  mark the row (folders are sent whole)
 //   S      select the marked rows, or the current file
@@ -31,6 +32,7 @@ private:
         std::filesystem::path path;
         bool directory{false};
         uint64_t size{0};
+        std::filesystem::file_time_type modified{};
     };
 
     void build_content(lv_obj_t* content) override;

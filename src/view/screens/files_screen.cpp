@@ -20,9 +20,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr int kRowHeight = 18;
-// A folder with more entries than this lists only the first ones; the rest
+// A folder with more entries than this lists only the newest ones; the rest
 // are still sent when the folder itself is marked.
 constexpr std::size_t kMaxEntries = 400;
+// Entries read (and stat'ed) to find the newest ones in a huge folder.
+constexpr std::size_t kMaxScan = 5000;
 // Selection sizes walk marked folders; this bounds the walk on a huge tree.
 constexpr std::size_t kMaxSizeWalk = 20000;
 
@@ -132,20 +134,25 @@ void FilesScreen::open(const fs::path& directory, const std::string& focus) {
             }
             entry.size = it->file_size(entry_error);
         }
+        entry.modified = it->last_write_time(entry_error);
         entries.push_back(std::move(entry));
-        if (entries.size() >= kMaxEntries) {
+        if (entries.size() >= kMaxScan) {
             break;
         }
     }
     if (error) {
         error_ = error.message();
     }
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-        if (a.directory != b.directory) {
-            return a.directory;
+    // Newest on top: what is sent is usually what just arrived or was shot.
+    const auto newest_first = [](const Entry& a, const Entry& b) {
+        if (a.modified != b.modified) {
+            return a.modified > b.modified;
         }
         return a.name < b.name;
-    });
+    };
+    const auto shown = std::min(entries.size(), kMaxEntries);
+    std::partial_sort(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(shown), entries.end(), newest_first);
+    entries.resize(shown);
 
     cwd_ = directory;
     last_directory() = directory;
@@ -266,15 +273,16 @@ bool FilesScreen::on_escape() {
 bool FilesScreen::on_key(uint32_t key) {
     const int count = static_cast<int>(entries_.size());
     switch (key) {
+        // Both ends wrap: Up on the first row jumps to the last one.
         case LV_KEY_UP:
-            if (cursor_ > 0) {
-                --cursor_;
+            if (count > 1) {
+                cursor_ = cursor_ > 0 ? cursor_ - 1 : count - 1;
                 render();
             }
             return true;
         case LV_KEY_DOWN:
-            if (cursor_ + 1 < count) {
-                ++cursor_;
+            if (count > 1) {
+                cursor_ = cursor_ + 1 < count ? cursor_ + 1 : 0;
                 render();
             }
             return true;
