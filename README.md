@@ -225,6 +225,14 @@ When cross-compiling from another architecture, cargo would build the daemon for
 CMake refuses. Build `daemon/` for `aarch64-unknown-linux-gnu` first (natively, or with
 `cargo zigbuild`), then pass `-DZEROSEND_DAEMON_BINARY=/path/to/zerosend-daemon`.
 
+Every device build checks that the daemon is a Linux ELF64 AArch64 executable, and `cpack` checks
+every binary again in the staged tree and in the finished `.deb`; a macOS (Mach-O) or x86 binary
+stops the build instead of shipping. Keep the Linux daemon outside a source tree that is synced
+from a Mac (or exclude `daemon/target` from the sync): the simulator build writes a macOS daemon to
+the same `daemon/target/release` path. The checks have their own tests,
+`cmake -P tests/packaging/test-device-binary-check.cmake`, and `tools/check-installed.sh` runs the
+same check on the device after installing.
+
 ## Install on a CardputerZero
 
 Download `ZeroSend_<version>_m5stack1_arm64.deb` from

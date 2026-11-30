@@ -117,4 +117,23 @@ configure_file(
 )
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${APP_GENERATED_DIR}/conffiles")
 
+# Refuse to produce a .deb holding anything but Linux AArch64 executables: the
+# staged tree before packaging, then the finished .deb itself.
+if(NOT USE_DESKTOP)
+    set(APP_REQUIRED_EXECUTABLES "${CMAKE_INSTALL_BINDIR}/${PROJECT_NAME};lib/zerosend/zerosend-daemon")
+    list(TRANSFORM APP_REQUIRED_EXECUTABLES PREPEND "usr/")
+    set(APP_DEVICE_CHECK "${CMAKE_CURRENT_LIST_DIR}/device-binary-check.cmake")
+    file(WRITE "${APP_GENERATED_DIR}/cpack-check-staged.cmake"
+        "include(\"${APP_DEVICE_CHECK}\")\n"
+        "zerosend_check_device_tree(\"\${CPACK_TEMPORARY_INSTALL_DIRECTORY}\" \"${APP_REQUIRED_EXECUTABLES}\")\n")
+    file(WRITE "${APP_GENERATED_DIR}/cpack-check-deb.cmake"
+        "include(\"${APP_DEVICE_CHECK}\")\n"
+        "foreach(deb IN LISTS CPACK_PACKAGE_FILES)\n"
+        "    zerosend_check_deb(\"\${deb}\" \"${APP_REQUIRED_EXECUTABLES}\")\n"
+        "    message(STATUS \"Checked \${deb}: Linux AArch64 executables only\")\n"
+        "endforeach()\n")
+    set(CPACK_PRE_BUILD_SCRIPTS "${APP_GENERATED_DIR}/cpack-check-staged.cmake")
+    set(CPACK_POST_BUILD_SCRIPTS "${APP_GENERATED_DIR}/cpack-check-deb.cmake")
+endif()
+
 include(CPack)
