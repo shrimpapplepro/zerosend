@@ -723,6 +723,19 @@ if(USE_DESKTOP)
 else()
     set(APP_DAEMON_PATH "/usr/lib/zerosend/zerosend-daemon")
     if(ZEROSEND_DAEMON_BINARY)
+        # Checked on every build, not only at configure: the cached path can be
+        # overwritten after configure (a source-tree sync once replaced it with
+        # the macOS simulator daemon). The package step checks again.
+        add_custom_target(zerosend_daemon_check ALL
+            COMMAND "${CMAKE_COMMAND}" "-DCHECK_FILES=${ZEROSEND_DAEMON_BINARY}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/device-binary-check.cmake"
+            COMMENT "Checking zerosend-daemon is a Linux AArch64 ELF"
+            VERBATIM
+        )
+        if(TARGET zerosend_daemon)
+            add_dependencies(zerosend_daemon_check zerosend_daemon)
+        endif()
+        add_dependencies(${PROJECT_NAME} zerosend_daemon_check)
         install(PROGRAMS "${ZEROSEND_DAEMON_BINARY}" DESTINATION "lib/zerosend")
     endif()
 endif()
