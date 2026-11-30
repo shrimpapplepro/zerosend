@@ -46,8 +46,9 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 /// Largest text sent as a message (embedded in the request as a preview).
-/// Longer text is sent as a `.txt` file instead.
-const MAX_MESSAGE_BYTES: usize = 64_000;
+/// Longer text is sent as a `.txt` file instead, and is received that way
+/// too. Same limit as upstream LocalSend (`maxMessagePreviewBytes`).
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// A device unseen for this long leaves the list. Live peers re-confirm at
 /// least every 30s: each of our announcements makes them register back.
@@ -167,6 +168,9 @@ struct PendingReceive {
     session_id: String,
     alias: String,
     sender: SenderTarget,
+    /// Whether `sender.fingerprint` is proven by a client certificate.
+    /// Only verified senders can be paired.
+    verified: bool,
     files: HashMap<String, FileDto>,
     decision_tx: oneshot::Sender<PrepareUploadDecisionV2>,
 }
@@ -262,6 +266,8 @@ struct App {
     /// When each device last proved it is there (announcement, register,
     /// request). The core's store never forgets a device; the list does.
     last_seen: HashMap<String, Instant>,
+    /// (fingerprint, host) of every unreachable device already logged.
+    unreachable_logged: HashSet<(String, String)>,
     last_prune: Instant,
     last_devices: String,
     events_tx: mpsc::Sender<AppEvent>,
@@ -389,6 +395,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
         discovering: false,
         quick_save: options.quick_save,
         last_seen: HashMap::new(),
+        unreachable_logged: HashSet::new(),
         last_prune: Instant::now(),
         last_devices: String::new(),
         events_tx,
@@ -457,6 +464,7 @@ fn device_type_name(device_type: &Option<DeviceType>) -> &'static str {
 
 /// Returns the text of a "message request": a single text file whose content
 /// is already included as a preview, so there is nothing left to transfer.
+/// Text larger than [`MAX_MESSAGE_BYTES`] is received as a file instead.
 fn message_of(files: &HashMap<String, FileDto>) -> Option<&str> {
     if files.len() != 1 {
         return None;
@@ -465,7 +473,12 @@ fn message_of(files: &HashMap<String, FileDto>) -> Option<&str> {
     if file.file_type != "text" && !file.file_type.starts_with("text/") {
         return None;
     }
-    file.preview.as_deref()
+    if file.size > MAX_MESSAGE_BYTES as u64 {
+        return None;
+    }
+    file.preview
+        .as_deref()
+        .filter(|preview| preview.len() <= MAX_MESSAGE_BYTES)
 }
 
 impl App {
@@ -724,6 +737,19 @@ impl App {
     fn handle_discovery(&mut self, event: DiscoveryEvent) {
         let device = match &event {
             DiscoveryEvent::Discovered { device } | DiscoveryEvent::Updated { device } => device,
+            // Heard announcing, but its server did not answer (often a
+            // firewall). It stays out of the confirmed devices; tell once.
+            DiscoveryEvent::Unreachable { device, error } => {
+                let host = device.http().map(|http| http.host.clone()).unwrap_or_default();
+                if self.unreachable_logged.insert((device.fingerprint.clone(), host.clone())) {
+                    let reason: String = sanitize::single_line(error).chars().take(300).collect();
+                    emit(json!({ "ev": "log", "text": format!(
+                        "{} ({host}) announced itself but could not be reached: {reason}",
+                        sanitize::single_line(&device.alias),
+                    ) }));
+                }
+                return;
+            }
             DiscoveryEvent::MulticastFailed => {
                 emit(json!({ "ev": "log", "text": "Multicast stopped; no longer hearing announcements" }));
                 return;
@@ -764,7 +790,7 @@ impl App {
         };
         let discovery = self.discovery.clone();
         tokio::spawn(async move {
-            discovery.add_device(device).await;
+            discovery.observe_inbound(device).await;
         });
     }
 
@@ -775,11 +801,18 @@ impl App {
                 session_id,
                 ip,
                 info,
-                cert_fingerprint,
+                sender_fingerprint,
                 files,
                 decision_tx,
             } => {
-                self.device_confirmed(ip.to_string(), info.clone());
+                // The server always runs with TLS, so a fingerprint here is
+                // proven by the client certificate (core rejects an `info`
+                // claiming another one). Without it the sender is anonymous:
+                // its `info` must not rename or re-route a known device.
+                let verified = sender_fingerprint.is_some();
+                if verified {
+                    self.device_confirmed(ip.to_string(), info.clone());
+                }
                 let alias = sanitize::single_line(&info.alias);
 
                 if let Some(message) = message_of(&files) {
@@ -802,11 +835,11 @@ impl App {
                     host: ip.to_string(),
                     port: info.port,
                     protocol: info.protocol,
-                    fingerprint: cert_fingerprint.unwrap_or_else(|| info.fingerprint.clone()),
+                    fingerprint: sender_fingerprint.unwrap_or_else(|| info.fingerprint.clone()),
                 };
                 let total: u64 = files.values().map(|file| file.size).sum();
 
-                if self.quick_save || self.paired.contains(&sender.fingerprint) {
+                if self.quick_save || (verified && self.paired.contains(&sender.fingerprint)) {
                     let ids: HashSet<String> = files.keys().cloned().collect();
                     if decision_tx.send(PrepareUploadDecisionV2::Accept(ids)).is_ok() {
                         emit(json!({
@@ -847,6 +880,7 @@ impl App {
                     session_id,
                     alias,
                     sender,
+                    verified,
                     files,
                     decision_tx,
                 });
@@ -1021,7 +1055,9 @@ impl App {
             emit(json!({ "ev": "request_ended", "alias": pending.alias, "text": "Declined" }));
             return;
         }
-        if pair {
+        // An unverified sender has no stable identity worth pairing; a pair
+        // answer still accepts, but never pairs.
+        if pair && pending.verified {
             let channels = self
                 .discovery
                 .device_by_fingerprint(&pending.sender.fingerprint)
