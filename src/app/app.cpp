@@ -16,6 +16,7 @@
 #include "transfer_overlay.h"
 #include "zerosend_service.h"
 
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -60,6 +61,27 @@
 
 namespace app {
 namespace {
+
+// SIGTERM (systemd at poweroff, the power slider, the launcher closing us),
+// SIGINT and SIGHUP end the app through the same path as holding Esc. The
+// handler only sets a flag and pokes the main loop's eventfd, both async-signal-safe.
+volatile std::sig_atomic_t g_stop_signal = 0;
+
+void on_stop_signal(int sig) {
+    g_stop_signal = sig;
+#if !USE_DESKTOP
+    platform::wake_main_loop();
+#endif
+}
+
+void install_stop_signals() {
+    struct sigaction sa {};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+}
 
 void quit_requested_observer(lv_observer_t* observer, lv_subject_t* subject) {
     auto* running = static_cast<bool*>(lv_observer_get_user_data(observer));
@@ -345,9 +367,10 @@ int Application::run() {
                                                   quit_requested_observer,
                                                   &running);
 
+    install_stop_signals();
     LOG_INFO("LVGL app started at {}x{}", lv_display_get_horizontal_resolution(display),
              lv_display_get_vertical_resolution(display));
-    while (running
+    while (running && !g_stop_signal
 #if USE_DESKTOP
            && simulator_frame.process_events()
 #endif
@@ -365,6 +388,9 @@ int Application::run() {
 #endif
     }
 
+    if (g_stop_signal) {
+        LOG_INFO("signal {} received, quitting", static_cast<int>(g_stop_signal));
+    }
     if (quit_observer) {
         lv_observer_remove(quit_observer);
     }
